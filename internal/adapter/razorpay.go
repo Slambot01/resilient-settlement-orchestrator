@@ -13,6 +13,7 @@ import (
 	rzperrors "github.com/razorpay/razorpay-go/errors"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Slambot01/resilient-settlement-orchestrator/internal/pkg/tracing"
 )
@@ -105,9 +106,27 @@ func (r *RazorpayAdapter) RefundPayment(ctx context.Context, pspPaymentID string
 	)
 	defer span.End()
 
-	// shortcut: the razorpay-go SDK has no idempotency header, so the key is only stored in notes
-	// for reconciliation to match; a refund retried after a failed DB commit can be duplicated.
-	// Upgrade by checking existing refunds (Refund.All with this note) before creating one.
+	// The razorpay-go SDK has no idempotency header, so the key goes in the refund's notes and a
+	// retry (e.g. after a failed DB commit) first looks for a refund already carrying it.
+	// shortcut: only the 100 most recent refunds on the payment are checked; page through them if a
+	// payment can ever have more.
+	existing, err := r.client.Payment.FetchMultipleRefund(pspPaymentID, map[string]interface{}{"count": 100}, nil)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		// Fail rather than refund blind: creating one now could pay the customer twice.
+		return nil, fmt.Errorf("razorpay list refunds: %w", err)
+	}
+	items, _ := existing["items"].([]interface{})
+	for _, it := range items {
+		refund, _ := it.(map[string]interface{})
+		notes, _ := refund["notes"].(map[string]interface{}) // Razorpay sends [] when a refund has no notes
+		if key, _ := notes["idempotency_key"].(string); idempotencyKey != "" && key == idempotencyKey {
+			span.SetAttributes(attribute.Bool("psp.refund_replayed", true))
+			return razorpayRefundResponse(span, refund, pspPaymentID), nil
+		}
+	}
+
 	data := map[string]interface{}{
 		"payment_id": pspPaymentID,
 		"notes":      map[string]interface{}{"idempotency_key": idempotencyKey},
@@ -123,6 +142,10 @@ func (r *RazorpayAdapter) RefundPayment(ctx context.Context, pspPaymentID string
 		return nil, fmt.Errorf("razorpay refund: %w", err)
 	}
 
+	return razorpayRefundResponse(span, body, pspPaymentID), nil
+}
+
+func razorpayRefundResponse(span trace.Span, body map[string]interface{}, pspPaymentID string) *PSPRefundResponse {
 	refundID, _ := body["id"].(string)
 	refundAmount, _ := body["amount"].(float64)
 	status, _ := body["status"].(string)
@@ -134,7 +157,7 @@ func (r *RazorpayAdapter) RefundPayment(ctx context.Context, pspPaymentID string
 		PSPPaymentID: pspPaymentID,
 		Amount:       int64(refundAmount),
 		Status:       status,
-	}, nil
+	}
 }
 
 func (r *RazorpayAdapter) CancelPayment(ctx context.Context, pspPaymentID string) error {
