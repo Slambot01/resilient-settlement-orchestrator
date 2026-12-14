@@ -1,58 +1,39 @@
-linters-settings:
-  govet:
-    enable:
-      - shadow
-  golint:
-    min-confidence: 0
-  gocyclo:
-    min-complexity: 15
-  maligned:
-    suggest-new: true
-  dupl:
-    threshold: 100
-  goconst:
-    min-len: 2
-    min-occurrences: 2
-  misspell:
-    locale: US
-  lll:
-    line-length: 140
-  goimports:
-    local-prefixes: github.com/Slambot01/resilient-settlement-orchestrator
-  gocritic:
-    enabled-tags:
-      - diagnostic
-      - experimental
-      - opinionated
-      - performance
-      - style
-    disabled-checks:
-      - wrapperFunc
-      - dupImport
-      - ifElseChain
-      - octalLiteral
+# golangci-lint v2 config. Same linters as before; gosimple and typecheck are part of
+# staticcheck and the core in v2, and settings for linters that were never enabled are dropped.
+version: "2"
 
 linters:
-  disable-all: true
+  default: none
   enable:
     - errcheck
-    - gosimple
     - govet
     - ineffassign
     - staticcheck
-    - typecheck
     - unused
-    - gofmt
-    - goimports
     - misspell
     - gosec
     - nilerr
+  settings:
+    govet:
+      enable:
+        - shadow
+    misspell:
+      locale: US
+      # "cancelled" is the payment status value stored in the database.
+      ignore-rules:
+        - cancelled
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+          - gosec
 
-issues:
-  exclude-rules:
-    - path: _test\.go
-      linters:
-        - gocyclo
-        - errcheck
-        - dupl
-        - gosec
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/Slambot01/resilient-settlement-orchestrator

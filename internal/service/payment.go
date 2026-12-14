@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -75,7 +76,7 @@ func (s *PaymentService) CreatePayment(ctx context.Context, req models.CreatePay
 		INSERT INTO payments (id, merchant_id, order_id, amount, currency, status, psp, customer_email, customer_name, customer_phone, metadata, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)
 	`, paymentID, req.MerchantID, req.OrderID, req.Amount, req.Currency, models.PaymentStatusCreated, decision.SelectedPSP, req.CustomerEmail, req.CustomerName, req.CustomerPhone, req.Metadata, now)
-	
+
 	if err != nil {
 		tx.Rollback(ctx)
 		return nil, fmt.Errorf("inserting payment: %w", err)
@@ -87,7 +88,7 @@ func (s *PaymentService) CreatePayment(ctx context.Context, req models.CreatePay
 		INSERT INTO payment_state_transitions (id, payment_id, from_status, to_status, reason, triggered_by, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`, transitionID, paymentID, "", models.PaymentStatusCreated, "Payment initialized", "system", now)
-	
+
 	if err != nil {
 		tx.Rollback(ctx)
 		return nil, fmt.Errorf("inserting transition: %w", err)
@@ -157,8 +158,9 @@ func (s *PaymentService) CreatePayment(ctx context.Context, req models.CreatePay
 func (s *PaymentService) GetPayment(ctx context.Context, id string) (*models.PaymentResponse, error) {
 	var p models.Payment
 	err := s.db.QueryRow(ctx, `
-		SELECT id, merchant_id, order_id, amount, currency, status, psp, psp_payment_id, customer_email, total_refunded, created_at, updated_at
-		FROM payments WHERE id = $1
+		SELECT id, merchant_id, order_id, amount, currency, status, COALESCE(psp, ''), COALESCE(psp_payment_id, ''),
+		       COALESCE(customer_email, ''), total_refunded, created_at, updated_at
+		FROM payments WHERE id = $1 -- nullable columns: a PSP-declined payment has no psp_payment_id
 	`, id).Scan(&p.ID, &p.MerchantID, &p.OrderID, &p.Amount, &p.Currency, &p.Status, &p.PSP, &p.PSPPaymentID, &p.CustomerEmail, &p.TotalRefunded, &p.CreatedAt, &p.UpdatedAt)
 
 	if err != nil {
@@ -273,13 +275,18 @@ func (s *PaymentService) CapturePayment(ctx context.Context, id string) (*models
 		return nil, ErrNotAuthorized
 	}
 
-	// Call PSP under row lock — prevents double-capture at PSP level
+	// Call PSP under row lock — prevents double-capture at PSP level.
+	// shortcut: the row lock (and a pool connection) is held for the PSP round trip, so a slow PSP
+	// slows every operation on this payment; upgrade to a committed "capturing" state plus async
+	// finalization if PSP latency starts exhausting the pool.
 	adp, err := s.router.GetAdapter(models.PSPName(p.PSP))
 	if err != nil {
 		return nil, err
 	}
 
-	_, err = adp.CapturePayment(ctx, p.PSPPaymentID, p.Amount, p.Currency)
+	// One capture per payment, so the key is just the payment ID: a client retry after a failed
+	// commit replays the PSP's original result instead of capturing again.
+	_, err = adp.CapturePayment(ctx, p.PSPPaymentID, p.Amount, p.Currency, "capture:"+id)
 	if err != nil {
 		return nil, fmt.Errorf("psp capture failed: %w", err)
 	}
@@ -362,7 +369,10 @@ func (s *PaymentService) RefundPayment(ctx context.Context, id string, amount in
 		return nil, err
 	}
 
-	_, err = adp.RefundPayment(ctx, p.PSPPaymentID, amount)
+	// Keyed on the refunded total seen under the lock: a retry after a failed commit sees the same
+	// total and reuses the key, while the next genuine refund sees a new total and gets a new key.
+	refundKey := fmt.Sprintf("refund:%s:%d:%d", id, p.TotalRefunded, amount)
+	_, err = adp.RefundPayment(ctx, p.PSPPaymentID, amount, refundKey)
 	if err != nil {
 		return nil, fmt.Errorf("psp refund failed: %w", err)
 	}
@@ -409,14 +419,28 @@ func (s *PaymentService) RefundPayment(ctx context.Context, id string, amount in
 }
 
 // CancelPayment cancels an authorized payment.
+// Locks the row like capture and refund, so a concurrent capture and cancel cannot both reach the PSP.
 func (s *PaymentService) CancelPayment(ctx context.Context, id string) (*models.PaymentResponse, error) {
 	ctx, span := paymentTracer.Start(ctx, "payment.cancel")
 	span.SetAttributes(attribute.String("payment.id", id))
 	defer span.End()
 
-	p, err := s.GetPayment(ctx, id)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // no-op after Commit
+
+	var p models.Payment
+	err = tx.QueryRow(ctx, `
+		SELECT id, status, psp, psp_payment_id
+		FROM payments WHERE id = $1 FOR UPDATE
+	`, id).Scan(&p.ID, &p.Status, &p.PSP, &p.PSPPaymentID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrPaymentNotFound
+		}
+		return nil, fmt.Errorf("locking payment: %w", err)
 	}
 
 	if p.Status != models.PaymentStatusAuthorized {
@@ -428,14 +452,31 @@ func (s *PaymentService) CancelPayment(ctx context.Context, id string) (*models.
 		return nil, err
 	}
 
-	err = adp.CancelPayment(ctx, p.PSPPaymentID)
-	if err != nil {
+	if err := adp.CancelPayment(ctx, p.PSPPaymentID); err != nil {
 		return nil, fmt.Errorf("psp cancel failed: %w", err)
 	}
 
-	err = s.updatePaymentState(ctx, id, p.Status, models.PaymentStatusCancelled, p.PSPPaymentID, "Payment cancelled via API", "api")
-	if err != nil {
-		return nil, err
+	now := time.Now().UTC()
+	if _, err := tx.Exec(ctx, `
+		UPDATE payments SET status = $1, updated_at = $2 WHERE id = $3
+	`, models.PaymentStatusCancelled, now, id); err != nil {
+		return nil, fmt.Errorf("updating cancel state: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO payment_state_transitions (id, payment_id, from_status, to_status, reason, triggered_by, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, uuid.NewString(), id, models.PaymentStatusAuthorized, models.PaymentStatusCancelled,
+		"Payment cancelled via API", "api", now); err != nil {
+		return nil, fmt.Errorf("recording cancel transition: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit cancel tx: %w", err)
+	}
+
+	if s.pubsub != nil {
+		s.pubsub.PublishPaymentEvent(ctx, id, string(models.PaymentStatusAuthorized), string(models.PaymentStatusCancelled), "api")
 	}
 
 	return s.GetPayment(ctx, id)
