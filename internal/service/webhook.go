@@ -219,28 +219,9 @@ func (s *WebhookService) processCaptureWebhook(ctx context.Context, paymentID, p
 		return fmt.Errorf("recording transition: %w", err)
 	}
 
-	// 4. Post ledger entries within the same transaction
-	//    Debit: PSP_SETTLEMENT (asset increases — PSP owes us money)
-	//    Credit: MERCHANT_PAY (liability increases — we owe the merchant)
-	txID := uuid.NewString()
-	_, err = tx.Exec(ctx, `
-		INSERT INTO ledger_transactions (id, payment_id, transaction_type, status, created_at, posted_at)
-		VALUES ($1, $2, $3, $4, $5, $5)
-	`, txID, paymentID, "payment_capture", models.TxStatusPosted, now)
-	if err != nil {
-		return fmt.Errorf("inserting ledger tx: %w", err)
-	}
-
-	// Debit PSP_SETTLEMENT
-	err = s.postEntryInTx(ctx, tx, txID, models.AccPSPSettlement, amount, 0, paymentID, "Payment captured", now)
-	if err != nil {
-		return fmt.Errorf("debit entry: %w", err)
-	}
-
-	// Credit MERCHANT_PAY
-	err = s.postEntryInTx(ctx, tx, txID, models.AccMerchantPayable, 0, amount, paymentID, "Payment captured", now)
-	if err != nil {
-		return fmt.Errorf("credit entry: %w", err)
+	// 4. Post ledger entries within the same transaction (same key as the API capture path)
+	if _, err := postLedgerTx(ctx, tx, captureLedgerTx(paymentID, amount)); err != nil {
+		return fmt.Errorf("posting capture ledger: %w", err)
 	}
 
 	// 5. Commit — all or nothing
@@ -304,7 +285,6 @@ func (s *WebhookService) processRefundWebhook(ctx context.Context, paymentID str
 		return nil
 	}
 
-	// Extract refund amount from payload
 	var parsed map[string]interface{}
 	if err := json.Unmarshal(payload, &parsed); err != nil {
 		return fmt.Errorf("parsing refund webhook payload: %w", err)
@@ -314,32 +294,51 @@ func (s *WebhookService) processRefundWebhook(ctx context.Context, paymentID str
 	if refundAmount <= 0 {
 		return fmt.Errorf("invalid refund amount in webhook payload")
 	}
+	// The refund ID is what tells "confirmation of a refund we already booked via the API" apart
+	// from "a new refund made in the PSP dashboard"; without it we would double-book.
+	refundID := extractRefundID(parsed)
+	if refundID == "" {
+		return fmt.Errorf("refund webhook has no refund id")
+	}
 
 	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }() // no-op after Commit
 
 	now := time.Now().UTC()
 
 	var currentStatus models.PaymentStatus
-	var totalAmount int64
-	err = tx.QueryRow(ctx, `SELECT status, amount FROM payments WHERE id = $1 FOR UPDATE`, paymentID).Scan(&currentStatus, &totalAmount)
+	var totalAmount, totalRefunded int64
+	err = tx.QueryRow(ctx, `SELECT status, amount, total_refunded FROM payments WHERE id = $1 FOR UPDATE`, paymentID).
+		Scan(&currentStatus, &totalAmount, &totalRefunded)
 	if err != nil {
 		return err
 	}
 
-	newStatus := models.PaymentStatusRefunded
-	if refundAmount < totalAmount {
-		newStatus = models.PaymentStatusPartiallyRefunded
+	posted, err := postLedgerTx(ctx, tx, refundLedgerTx(paymentID, refundID, refundAmount))
+	if err != nil {
+		return fmt.Errorf("posting refund ledger: %w", err)
+	}
+	if !posted {
+		return nil // already booked when the refund was made through our API
 	}
 
+	newTotal := totalRefunded + refundAmount
+	if newTotal > totalAmount {
+		return fmt.Errorf("refund webhook would refund %d of %d", newTotal, totalAmount)
+	}
+	newStatus := models.PaymentStatusPartiallyRefunded
+	if newTotal == totalAmount {
+		newStatus = models.PaymentStatusRefunded
+	}
 	if err := ValidateTransition(currentStatus, newStatus); err != nil {
 		return err
 	}
 
-	_, err = tx.Exec(ctx, `UPDATE payments SET status = $1, updated_at = $2 WHERE id = $3`, newStatus, now, paymentID)
+	_, err = tx.Exec(ctx, `UPDATE payments SET status = $1, total_refunded = $2, updated_at = $3 WHERE id = $4`,
+		newStatus, newTotal, now, paymentID)
 	if err != nil {
 		return err
 	}
@@ -352,65 +351,7 @@ func (s *WebhookService) processRefundWebhook(ctx context.Context, paymentID str
 		return err
 	}
 
-	// Reverse the original capture ledger entries
-	txID := uuid.NewString()
-	_, err = tx.Exec(ctx, `
-		INSERT INTO ledger_transactions (id, payment_id, transaction_type, status, created_at, posted_at)
-		VALUES ($1, $2, $3, $4, $5, $5)
-	`, txID, paymentID, "refund", models.TxStatusPosted, now)
-	if err != nil {
-		return err
-	}
-
-	// Debit MERCHANT_PAY (reduce liability — we owe the merchant less)
-	err = s.postEntryInTx(ctx, tx, txID, models.AccMerchantPayable, refundAmount, 0, paymentID, "Refund processed", now)
-	if err != nil {
-		return err
-	}
-
-	// Credit REFUND_EXP (expense increases)
-	err = s.postEntryInTx(ctx, tx, txID, models.AccRefundExpense, 0, refundAmount, paymentID, "Refund processed", now)
-	if err != nil {
-		return err
-	}
-
 	return tx.Commit(ctx)
-}
-
-// postEntryInTx inserts a ledger entry and updates the account balance within an existing transaction.
-// Uses SELECT FOR UPDATE to prevent balance drift under concurrency.
-func (s *WebhookService) postEntryInTx(ctx context.Context, tx pgx.Tx, txID, accountCode string, debit, credit int64, refID, desc string, now time.Time) error {
-	var accountID string
-	var currentBalance int64
-	var accType models.AccountType
-
-	err := tx.QueryRow(ctx,
-		`SELECT id, current_balance, account_type FROM ledger_accounts WHERE account_code = $1 FOR UPDATE`,
-		accountCode,
-	).Scan(&accountID, &currentBalance, &accType)
-	if err != nil {
-		return fmt.Errorf("locking account %s: %w", accountCode, err)
-	}
-
-	newBalance := currentBalance
-	switch accType {
-	case models.AccountTypeAsset, models.AccountTypeExpense:
-		newBalance += debit - credit
-	case models.AccountTypeLiability, models.AccountTypeRevenue:
-		newBalance += credit - debit
-	}
-
-	_, err = tx.Exec(ctx, `UPDATE ledger_accounts SET current_balance = $1 WHERE id = $2`, newBalance, accountID)
-	if err != nil {
-		return err
-	}
-
-	_, err = tx.Exec(ctx, `
-		INSERT INTO ledger_entries (id, transaction_id, account_id, debit, credit, running_balance, description, reference_id, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, uuid.NewString(), txID, accountID, debit, credit, newBalance, desc, refID, now)
-
-	return err
 }
 
 // extractPSPPaymentID pulls the payment identifier from a raw webhook payload.
@@ -477,6 +418,29 @@ func extractRefundAmount(data map[string]interface{}) int64 {
 	}
 
 	return 0
+}
+
+// extractRefundID returns the PSP's refund ID: Stripe data.object.id, Razorpay
+// payload.refund.entity.id, or a flat refund_id (mock).
+func extractRefundID(data map[string]interface{}) string {
+	if obj, ok := data["data"].(map[string]interface{}); ok {
+		if inner, ok := obj["object"].(map[string]interface{}); ok {
+			if id, ok := inner["id"].(string); ok {
+				return id
+			}
+		}
+	}
+	if p, ok := data["payload"].(map[string]interface{}); ok {
+		if refund, ok := p["refund"].(map[string]interface{}); ok {
+			if entity, ok := refund["entity"].(map[string]interface{}); ok {
+				if id, ok := entity["id"].(string); ok {
+					return id
+				}
+			}
+		}
+	}
+	id, _ := data["refund_id"].(string)
+	return id
 }
 
 func nilIfEmpty(s string) *string {

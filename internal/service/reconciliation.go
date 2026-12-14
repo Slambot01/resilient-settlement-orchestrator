@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -94,11 +95,15 @@ func (s *ReconciliationService) RunBatchReconciliation(ctx context.Context, psp 
 		// (2) most PSPs don't offer bulk status endpoints.
 		// TODO: If PSP supports batch status API, use it to reduce round-trips.
 		pspStatus, err := pspAdapter.GetPaymentStatus(ctx, rec.PSPPaymentID)
-		if err != nil {
-			// PSP record not found — flag discrepancy
+		if errors.Is(err, adapter.ErrPSPPaymentNotFound) {
 			s.insertDiscrepancy(ctx, recordID, rec.ID, models.DiscrepancyMissingInPSP, &rec.Amount, nil, string(rec.Status), "")
 			discrepancies++
 			continue
+		}
+		if err != nil {
+			// An outage is not a discrepancy: fail the run so it is retried, instead of flagging every payment.
+			s.markFailed(ctx, recordID, err.Error())
+			return nil, fmt.Errorf("fetching psp status for %s: %w", rec.ID, err)
 		}
 
 		// Compare amounts
@@ -109,8 +114,7 @@ func (s *ReconciliationService) RunBatchReconciliation(ctx context.Context, psp 
 		}
 
 		// Compare status (normalize PSP status to our internal mapping)
-		normalizedStatus := normalizePSPStatus(psp, pspStatus.Status)
-		if normalizedStatus != string(rec.Status) {
+		if !statusMatches(rec.Status, normalizePSPStatus(psp, pspStatus.Status)) {
 			s.insertDiscrepancy(ctx, recordID, rec.ID, models.DiscrepancyStatusMismatch, &rec.Amount, &pspStatus.Amount, string(rec.Status), pspStatus.Status)
 			discrepancies++
 			continue
@@ -140,50 +144,6 @@ func (s *ReconciliationService) RunBatchReconciliation(ctx context.Context, psp 
 	return s.GetReconciliationRecord(ctx, recordID)
 }
 
-// ReconcileSinglePayment performs real-time reconciliation on a single payment.
-// Typically called after processing a webhook.
-func (s *ReconciliationService) ReconcileSinglePayment(ctx context.Context, paymentID string) error {
-	var psp, pspPaymentID string
-	var amount int64
-	var status models.PaymentStatus
-
-	err := s.db.QueryRow(ctx,
-		`SELECT psp, psp_payment_id, amount, status FROM payments WHERE id = $1`, paymentID,
-	).Scan(&psp, &pspPaymentID, &amount, &status)
-	if err != nil {
-		return fmt.Errorf("fetching payment: %w", err)
-	}
-
-	if pspPaymentID == "" {
-		return nil // nothing to reconcile yet
-	}
-
-	pspAdapter, ok := s.adapters[psp]
-	if !ok {
-		return fmt.Errorf("unknown psp: %s", psp)
-	}
-
-	pspStatus, err := pspAdapter.GetPaymentStatus(ctx, pspPaymentID)
-	if err != nil {
-		slog.Warn("realtime recon: could not fetch PSP status",
-			slog.String("payment_id", paymentID),
-			slog.Any("error", err),
-		)
-		return nil
-	}
-
-	normalizedStatus := normalizePSPStatus(psp, pspStatus.Status)
-	if normalizedStatus != string(status) {
-		slog.Warn("realtime recon: status mismatch detected",
-			slog.String("payment_id", paymentID),
-			slog.String("internal", string(status)),
-			slog.String("psp", pspStatus.Status),
-		)
-	}
-
-	return nil
-}
-
 func (s *ReconciliationService) GetReconciliationRecord(ctx context.Context, id string) (*models.ReconciliationRecord, error) {
 	var r models.ReconciliationRecord
 	err := s.db.QueryRow(ctx, `
@@ -194,7 +154,7 @@ func (s *ReconciliationService) GetReconciliationRecord(ctx context.Context, id 
 		&r.InternalRecordCount, &r.MatchedCount, &r.DiscrepancyCount, &r.Status, &r.CreatedAt, &r.CompletedAt)
 
 	if err != nil {
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("reconciliation record not found")
 		}
 		return nil, err
@@ -204,9 +164,9 @@ func (s *ReconciliationService) GetReconciliationRecord(ctx context.Context, id 
 
 func (s *ReconciliationService) GetDiscrepancies(ctx context.Context, reconID string) ([]models.Discrepancy, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT id, reconciliation_record_id, payment_id, discrepancy_type,
-			internal_amount, psp_amount, internal_status, psp_status,
-			resolution_status, resolution_notes, created_at, resolved_at
+		SELECT id, reconciliation_record_id, COALESCE(payment_id::text, ''), discrepancy_type,
+			internal_amount, psp_amount, COALESCE(internal_status, ''), COALESCE(psp_status, ''),
+			COALESCE(resolution_status, 'open'), COALESCE(resolution_notes, ''), created_at, resolved_at
 		FROM reconciliation_discrepancies
 		WHERE reconciliation_record_id = $1
 		ORDER BY created_at ASC
@@ -258,6 +218,20 @@ func (s *ReconciliationService) markFailed(ctx context.Context, recordID, errMsg
 			slog.Any("error", err),
 		)
 	}
+}
+
+// statusMatches compares our status with the PSP's normalized one. PSPs keep a refunded payment
+// in its captured state (Stripe stays "succeeded"; Razorpay says "refunded" only once fully
+// refunded), so both count as agreeing with our refunded and partially_refunded states.
+func statusMatches(internal models.PaymentStatus, psp string) bool {
+	if psp == string(internal) {
+		return true
+	}
+	switch internal {
+	case models.PaymentStatusRefunded, models.PaymentStatusPartiallyRefunded:
+		return psp == string(models.PaymentStatusCaptured) || psp == string(models.PaymentStatusRefunded)
+	}
+	return false
 }
 
 // normalizePSPStatus maps raw PSP status strings to our internal status.

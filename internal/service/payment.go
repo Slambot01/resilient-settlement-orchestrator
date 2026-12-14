@@ -312,6 +312,11 @@ func (s *PaymentService) CapturePayment(ctx context.Context, id string) (*models
 		return nil, fmt.Errorf("recording capture transition: %w", err)
 	}
 
+	// Same key as the capture webhook, so whichever path wins books the money exactly once.
+	if _, err := postLedgerTx(ctx, tx, captureLedgerTx(id, p.Amount)); err != nil {
+		return nil, fmt.Errorf("posting capture ledger: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit capture tx: %w", err)
 	}
@@ -372,9 +377,15 @@ func (s *PaymentService) RefundPayment(ctx context.Context, id string, amount in
 	// Keyed on the refunded total seen under the lock: a retry after a failed commit sees the same
 	// total and reuses the key, while the next genuine refund sees a new total and gets a new key.
 	refundKey := fmt.Sprintf("refund:%s:%d:%d", id, p.TotalRefunded, amount)
-	_, err = adp.RefundPayment(ctx, p.PSPPaymentID, amount, refundKey)
+	refund, err := adp.RefundPayment(ctx, p.PSPPaymentID, amount, refundKey)
 	if err != nil {
 		return nil, fmt.Errorf("psp refund failed: %w", err)
+	}
+	// shortcut: a PSP that returns no refund ID gets our own key, which its refund webhook cannot
+	// match, so that webhook would book the refund again; all current adapters return an ID.
+	ledgerRef := refund.PSPRefundID
+	if ledgerRef == "" {
+		ledgerRef = refundKey
 	}
 
 	// Determine new status
@@ -404,6 +415,10 @@ func (s *PaymentService) RefundPayment(ctx context.Context, id string, amount in
 		"api", now)
 	if err != nil {
 		return nil, fmt.Errorf("recording refund transition: %w", err)
+	}
+
+	if _, err := postLedgerTx(ctx, tx, refundLedgerTx(id, ledgerRef, amount)); err != nil {
+		return nil, fmt.Errorf("posting refund ledger: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

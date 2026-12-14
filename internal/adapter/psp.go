@@ -2,10 +2,15 @@ package adapter
 
 import (
 	"context"
+	"errors"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
+
+// ErrPSPPaymentNotFound means the PSP answered and has no such payment, as opposed to the PSP
+// being unreachable. Reconciliation only flags the first as a discrepancy.
+var ErrPSPPaymentNotFound = errors.New("payment not found at psp")
 
 // PSPPaymentRequest is the normalized input to any PSP.
 type PSPPaymentRequest struct {

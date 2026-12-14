@@ -5,9 +5,12 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"strings"
 
 	razorpay "github.com/razorpay/razorpay-go"
+	rzperrors "github.com/razorpay/razorpay-go/errors"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 
@@ -150,6 +153,12 @@ func (r *RazorpayAdapter) GetPaymentStatus(ctx context.Context, pspPaymentID str
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
+		// shortcut: Razorpay reports an unknown ID only as a 400 with this text, so we match on it;
+		// if they reword it, missing payments fail the run instead of being flagged.
+		var bre *rzperrors.BadRequestError
+		if errors.As(err, &bre) && strings.Contains(bre.Message, "does not exist") {
+			return nil, fmt.Errorf("razorpay get status: %w: %v", ErrPSPPaymentNotFound, err)
+		}
 		return nil, fmt.Errorf("razorpay get status: %w", err)
 	}
 

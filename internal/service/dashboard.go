@@ -123,10 +123,10 @@ func (s *DashboardService) GetStats(ctx context.Context, from, to time.Time) (*D
 	}
 	// PSP breakdown (count per PSP)
 	rows, err = s.db.Query(ctx, `
-		SELECT psp, COUNT(*)
+		SELECT COALESCE(psp, ''), COUNT(*)
 		FROM payments
 		WHERE created_at >= $1 AND created_at < $2
-		GROUP BY psp
+		GROUP BY 1
 	`, from, to)
 	if err != nil {
 		return nil, fmt.Errorf("querying PSP breakdown: %w", err)
@@ -218,13 +218,13 @@ func (s *DashboardService) GetPSPHealth(ctx context.Context) ([]PSPHealth, error
 
 	// Query DB for per-PSP payment outcomes
 	rows, err := s.db.Query(ctx, `
-		SELECT psp,
+		SELECT COALESCE(psp, '') AS psp,
 			COUNT(*) as total,
 			COUNT(*) FILTER (WHERE status = 'captured') as captured,
 			COUNT(*) FILTER (WHERE status = 'failed') as failed
 		FROM payments
-		GROUP BY psp
-		ORDER BY psp ASC
+		GROUP BY 1
+		ORDER BY 1 ASC
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("querying PSP metrics: %w", err)
@@ -313,7 +313,7 @@ func (s *DashboardService) GetRecentPayments(ctx context.Context, offset, limit 
 	}
 
 	rows, err := s.db.Query(ctx, `
-		SELECT id, merchant_id, order_id, amount, currency, status, psp, customer_email, created_at
+		SELECT id, merchant_id, order_id, amount, currency, status, COALESCE(psp, ''), customer_email, created_at
 		FROM payments
 		ORDER BY created_at DESC
 		LIMIT $1 OFFSET $2

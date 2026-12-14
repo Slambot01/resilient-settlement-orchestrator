@@ -44,10 +44,16 @@ Payments are where race conditions cost real money, so every money-moving path h
 | A panic left the key "processing" for 24 hours, so every retry got 409 | Deferred cleanup releases the key | `TestIdempotency_PanicReleasesKey` |
 | Two deliveries of one webhook arriving together: the second hit the unique index and returned an error | `INSERT ... ON CONFLICT DO NOTHING` decides atomically | `TestWebhook_DuplicateDeliveriesProcessedOnce` |
 | `GET` on a PSP-declined payment failed on its NULL `psp_payment_id` | Nullable columns read with `COALESCE` | `TestGetPayment_DeclinedPaymentIsReadable` |
+| A capture made through the API **never reached the ledger** (only the webhook booked it, and it skipped already-captured payments); refunds were never booked | Capture and refund write their ledger entries in the same DB transaction as the status change, through one shared posting function | `TestLedger_APIAndWebhookBookEachEventOnce`, `TestLedger_ParallelRefundsBookOnlyWhatWasRefunded` |
+| A refund made through the API and then confirmed by the PSP's webhook would be **booked twice** | Ledger transactions carry a unique idempotency key (`capture:<id>`, `refund:<psp-refund-id>`); the webhook books only refunds we have not seen, e.g. ones made in the PSP dashboard | `TestLedger_APIAndWebhookBookEachEventOnce` |
+| Two postings touching the same accounts in opposite order **deadlocked** | Accounts are locked in account-code order | `TestLedger_OppositeOrderPostingsDoNotDeadlock` |
+| Reconciliation flagged every partially refunded payment, because PSPs keep those in their captured state | Refunded states match a captured or refunded PSP status | `TestReconciliation_FlagsOnlyRealDiscrepancies` |
+| A PSP outage during reconciliation flagged every payment as "missing in PSP" | Only a PSP "not found" is a discrepancy; any other error fails the run | `TestReconciliation_PSPOutageFailsTheRunInsteadOfFlaggingPayments` |
+| With no matching rule, the router picked a PSP at random (Go map order) | Last resort picks the first available PSP by name | `TestRoute_LastResortIsDeterministic` |
 
 Already correct, now proven: 5 parallel captures charge once (`TestCapture_ParallelCapturesChargeOnce`), 10 parallel refunds never exceed the payment amount (`TestRefund_ParallelRefundsNeverExceedAmount`), 6 parallel requests with one key run the handler once (`TestIdempotency_ConcurrentSameKeyRunsOnce`), and every illegal state transition is rejected (`TestValidateTransition`).
 
-Known limits: the PSP call happens while the payment row is locked, so a slow PSP holds a database connection for its round trip. The Razorpay SDK has no idempotency header, so Razorpay refunds carry the key in `notes` for reconciliation instead.
+Known limits: the PSP call happens while the payment row is locked, so a slow PSP holds a database connection for its round trip. Routing rules run in list order; their `priority` and country conditions are not used yet. The Razorpay SDK has no idempotency header, so Razorpay refunds carry the key in `notes` for reconciliation instead.
 
 ## Architecture
 

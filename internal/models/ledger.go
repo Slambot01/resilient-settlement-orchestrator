@@ -71,6 +71,7 @@ type LedgerEntry struct {
 type PostTransactionRequest struct {
 	PaymentID       string
 	TransactionType string // "payment_capture", "refund", "fee", "settlement"
+	IdempotencyKey  string // optional; a second post with the same key is a no-op
 	Entries         []EntryLine
 }
 

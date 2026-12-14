@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 
 	"github.com/Slambot01/resilient-settlement-orchestrator/internal/adapter"
 	"github.com/Slambot01/resilient-settlement-orchestrator/internal/models"
@@ -111,8 +112,8 @@ func (r *PaymentRouter) Route(ctx context.Context, req models.CreatePaymentReque
 	// Explicit merchant preference (bypass rules, but still check breaker)
 	if req.RoutingPreferences != nil && req.RoutingPreferences.PreferredPSP != "" {
 		pref := models.PSPName(req.RoutingPreferences.PreferredPSP)
-		if adp, ok := r.adapters[pref]; ok {
-			if r.isAvailable(pref) {
+		if _, registered := r.adapters[pref]; registered {
+			if adp, ok := r.available(pref); ok {
 				span.SetAttributes(
 					attribute.String("psp.selected", string(pref)),
 					attribute.String("routing.reason", "merchant_preference"),
@@ -136,26 +137,24 @@ func (r *PaymentRouter) Route(ctx context.Context, req models.CreatePaymentReque
 		}
 
 		// Try primary PSP
-		if r.isAvailable(rule.PrimaryPSP) {
-			if adp, ok := r.adapters[rule.PrimaryPSP]; ok {
-				span.SetAttributes(
-					attribute.String("psp.selected", string(rule.PrimaryPSP)),
-					attribute.String("psp.fallback", string(rule.FallbackPSP)),
-					attribute.String("routing.reason", "rule_match"),
-					attribute.String("routing.rule", rule.Name),
-				)
-				return &models.RoutingDecision{
-					SelectedPSP: rule.PrimaryPSP,
-					FallbackPSP: rule.FallbackPSP,
-					Reason:      "rule_match",
-					RuleName:    rule.Name,
-				}, adp, nil
-			}
+		if adp, ok := r.available(rule.PrimaryPSP); ok {
+			span.SetAttributes(
+				attribute.String("psp.selected", string(rule.PrimaryPSP)),
+				attribute.String("psp.fallback", string(rule.FallbackPSP)),
+				attribute.String("routing.reason", "rule_match"),
+				attribute.String("routing.rule", rule.Name),
+			)
+			return &models.RoutingDecision{
+				SelectedPSP: rule.PrimaryPSP,
+				FallbackPSP: rule.FallbackPSP,
+				Reason:      "rule_match",
+				RuleName:    rule.Name,
+			}, adp, nil
 		}
 
 		// Primary is down — try fallback
-		if rule.FallbackPSP != "" && r.isAvailable(rule.FallbackPSP) {
-			if adp, ok := r.adapters[rule.FallbackPSP]; ok {
+		if rule.FallbackPSP != "" {
+			if adp, ok := r.available(rule.FallbackPSP); ok {
 				slog.Warn("primary PSP circuit open, using fallback",
 					slog.String("primary", string(rule.PrimaryPSP)),
 					slog.String("fallback", string(rule.FallbackPSP)),
@@ -169,9 +168,9 @@ func (r *PaymentRouter) Route(ctx context.Context, req models.CreatePaymentReque
 		}
 	}
 
-	// Last resort — any available adapter
-	for name, adp := range r.adapters {
-		if r.isAvailable(name) {
+	// Last resort: first available adapter by name, so the choice does not vary with map order.
+	for _, name := range slices.Sorted(maps.Keys(r.adapters)) {
+		if adp, ok := r.available(name); ok {
 			return &models.RoutingDecision{
 				SelectedPSP: name,
 				Reason:      "last_resort_fallback",
@@ -183,13 +182,18 @@ func (r *PaymentRouter) Route(ctx context.Context, req models.CreatePaymentReque
 	return nil, nil, fmt.Errorf("all PSPs are unavailable")
 }
 
-func (r *PaymentRouter) isAvailable(psp models.PSPName) bool {
-	_ = codes.Error // keep import alive for future use
-	cb, ok := r.breakers[psp]
+// available returns the adapter if it is registered and its breaker admits a call. The adapter is
+// checked first: Allow() moves an open breaker to half-open, which must not happen for a PSP we
+// then cannot call.
+func (r *PaymentRouter) available(psp models.PSPName) (adapter.PSPAdapter, bool) {
+	adp, ok := r.adapters[psp]
 	if !ok {
-		return true
+		return nil, false
 	}
-	return cb.Allow()
+	if cb, ok := r.breakers[psp]; ok && !cb.Allow() {
+		return nil, false
+	}
+	return adp, true
 }
 
 func (r *PaymentRouter) matches(cond models.RoutingConditions, req models.CreatePaymentRequest) bool {
