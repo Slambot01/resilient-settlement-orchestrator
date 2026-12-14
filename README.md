@@ -1,6 +1,6 @@
 # Resilient Settlement Orchestrator
 
-A production-grade **Payment Orchestration and Ledger System** built in Go that handles multi-PSP routing, double-entry bookkeeping, asynchronous webhook management, and automated reconciliation - with full distributed tracing, metrics, and Helm-based Kubernetes deployment.
+A **Payment Orchestration and Ledger System** built in Go that handles multi-PSP routing, double-entry bookkeeping, asynchronous webhook management, and automated reconciliation - with full distributed tracing, metrics, and Helm-based Kubernetes deployment.
 
 Built for scale, fault tolerance, and high availability on Google Cloud Platform using Google Kubernetes Engine, Cloud SQL, and Pub/Sub.
 
@@ -13,7 +13,7 @@ Built for scale, fault tolerance, and high availability on Google Cloud Platform
 * **Asynchronous Webhook Processing** : High-throughput, signature-verified webhook handling with Dead Letter Queues (DLQ) via Google Cloud Pub/Sub.
 * **Reconciliation Engine** : Automated detection of discrepancies between internal ledger records and external PSP settlements.
 * **Complete Audit Trail** : Immutable records of every state transition, ledger entry, and incoming webhook.
-* **Enterprise Security** : Google Workload Identity Federation, GCP Secret Manager integration, TLS/mTLS, and strict rate limiting.
+* **Enterprise Security** : Google Workload Identity Federation, GCP Secret Manager integration, TLS at the load balancer, and Redis-backed rate limiting.
 * **Full Observability** : OpenTelemetry distributed tracing, Prometheus metrics, Jaeger trace visualization, and Grafana dashboards.
 * **Helm Chart Deployment** : Parameterized Kubernetes deployment with environment-specific overrides (dev/staging/prod).
 
@@ -30,6 +30,24 @@ Built for scale, fault tolerance, and high availability on Google Cloud Platform
 | **Infrastructure as Code** | Terraform |
 | **Container Orchestration** | Google Kubernetes Engine (GKE), Helm v3 |
 | **CI/CD Pipeline** | GitHub Actions, Trivy Security Scans, Govulncheck |
+
+## Correctness Under Concurrency
+
+Payments are where race conditions cost real money, so every money-moving path has a test that fires concurrent or repeated requests at the real service, Postgres and Redis, and counts how often the PSP was actually called. CI runs them with the race detector on every push. The first group below were real bugs, each proven by its test failing on the old code before it was fixed.
+
+| Bug | Fix | Proving test |
+|---|---|---|
+| A capture and a cancel arriving together **both reached the PSP**: the card was captured and a cancel was still sent | `CancelPayment` takes the same `SELECT ... FOR UPDATE` row lock as capture and refund | `TestCaptureVsCancel_OnlyOneReachesPSP` |
+| A client retry after a failed DB commit could capture or refund **twice at the PSP** | Deterministic PSP idempotency keys (`capture:<id>`, `refund:<id>:<refunded-so-far>:<amount>`), sent to Stripe as `Idempotency-Key` | `TestPSPIdempotencyKeys` |
+| An `Idempotency-Key` reused on another endpoint replayed the first endpoint's response | Redis key scoped by merchant, method and path | `TestIdempotency_SameKeyOnAnotherEndpointIsNotReplayed` |
+| The same key with a different body silently returned the old response | SHA-256 of the body stored with the key; a mismatch returns 422 | `TestIdempotency_SameKeyDifferentBodyIsRejected` |
+| A panic left the key "processing" for 24 hours, so every retry got 409 | Deferred cleanup releases the key | `TestIdempotency_PanicReleasesKey` |
+| Two deliveries of one webhook arriving together: the second hit the unique index and returned an error | `INSERT ... ON CONFLICT DO NOTHING` decides atomically | `TestWebhook_DuplicateDeliveriesProcessedOnce` |
+| `GET` on a PSP-declined payment failed on its NULL `psp_payment_id` | Nullable columns read with `COALESCE` | `TestGetPayment_DeclinedPaymentIsReadable` |
+
+Already correct, now proven: 5 parallel captures charge once (`TestCapture_ParallelCapturesChargeOnce`), 10 parallel refunds never exceed the payment amount (`TestRefund_ParallelRefundsNeverExceedAmount`), 6 parallel requests with one key run the handler once (`TestIdempotency_ConcurrentSameKeyRunsOnce`), and every illegal state transition is rejected (`TestValidateTransition`).
+
+Known limits: the PSP call happens while the payment row is locked, so a slow PSP holds a database connection for its round trip. The Razorpay SDK has no idempotency header, so Razorpay refunds carry the key in `notes` for reconciliation instead.
 
 ## Architecture
 
@@ -107,20 +125,27 @@ graph TD
 
 ### 4. Payment State Machine
 
+Matches `internal/service/statemachine.go`; any transition not drawn here is rejected.
+
 ```mermaid
 stateDiagram-v2
     [*] --> created : "API Init"
+    created --> pending : "PSP processing"
     created --> authorized : "PSP Success"
     created --> failed : "PSP Reject/Timeout"
-    
-    authorized --> captured : "Manual/Auto Capture"
-    authorized --> voided : "Cancelled"
-    
-    captured --> refunded : "Partial/Full Refund"
-    captured --> settled : "Reconciliation Match"
-    captured --> dispute : "Chargeback"
-    
-    refunded --> settled
+
+    pending --> authorized
+    pending --> captured
+    pending --> failed
+
+    authorized --> captured : "Capture"
+    authorized --> cancelled : "Cancel"
+    authorized --> failed
+
+    captured --> partially_refunded : "Partial Refund"
+    captured --> refunded : "Full Refund"
+    partially_refunded --> partially_refunded : "Another Partial Refund"
+    partially_refunded --> refunded : "Remaining Amount Refunded"
 ```
 
 ### 5. Helm Chart Deployment Flow
@@ -179,6 +204,7 @@ graph LR
 │   ├── pubsub/              # GCP Pub/Sub publisher and subscriber
 │   └── service/             # Business logic (payment, ledger, router, webhook)
 ├── migrations/              # PostgreSQL schema migrations
+├── scripts/loadtest/        # Load test client and sample payload
 ├── monitoring/
 │   ├── prometheus.yml       # Prometheus scrape config
 │   └── grafana/             # Grafana dashboards and provisioning
@@ -225,7 +251,7 @@ graph LR
 
 ## Observability Stack
 
-The project includes a complete, production-grade observability setup:
+The project includes a complete observability setup:
 
 ### OpenTelemetry + Jaeger (Distributed Tracing)
 Every incoming HTTP request is traced end-to-end using OpenTelemetry. Spans cover:
@@ -281,6 +307,20 @@ curl -X POST http://localhost:8080/v1/payments \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: test-001" \
   -d '{"amount":10000,"currency":"INR","order_id":"test-order-1","merchant_id":"merchant_abc"}'
+```
+
+### Run the Tests
+
+The service and middleware tests use a real Postgres and Redis (the same setup CI uses); without `DB_HOST` and `REDIS_HOST` they are skipped.
+
+```bash
+docker run -d --name pg-test -e POSTGRES_USER=payment_user -e POSTGRES_PASSWORD=test_password \
+  -e POSTGRES_DB=payment_orchestrator_test -p 55433:5432 postgres:16-alpine
+docker run -d --name redis-test -p 56379:6379 redis:7-alpine
+
+DB_HOST=127.0.0.1 DB_PORT=55433 DB_USER=payment_user DB_PASSWORD=test_password \
+DB_NAME=payment_orchestrator_test DB_SSL_MODE=disable REDIS_HOST=127.0.0.1 REDIS_PORT=56379 \
+go test -race ./...
 ```
 
 ### Access the UIs

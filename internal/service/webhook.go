@@ -86,26 +86,12 @@ func (s *WebhookService) ingestWebhookInternal(ctx context.Context, psp, eventTy
 	// 2. Build idempotency key from PSP + raw payload hash
 	idempotencyKey := fmt.Sprintf("%s:%s:%s", psp, eventType, uuid.NewSHA1(uuid.NameSpaceDNS, payload).String())
 
-	// 3. Check for duplicate (idempotent insert)
-	var existingID string
-	err := s.db.QueryRow(ctx,
-		`SELECT id FROM webhook_events WHERE idempotency_key = $1`, idempotencyKey,
-	).Scan(&existingID)
-
-	if err == nil {
-		slog.Info("webhook already processed, skipping", slog.String("idempotency_key", idempotencyKey))
-		return nil
-	}
-	if err != pgx.ErrNoRows {
-		return fmt.Errorf("checking duplicate webhook: %w", err)
-	}
-
 	// 4. Extract PSP payment ID from payload
 	pspPaymentID := extractPSPPaymentID(psp, payload)
 
 	// 5. Look up internal payment by PSP reference
 	var internalPaymentID string
-	err = s.db.QueryRow(ctx,
+	err := s.db.QueryRow(ctx,
 		`SELECT id FROM payments WHERE psp = $1 AND psp_payment_id = $2`, psp, pspPaymentID,
 	).Scan(&internalPaymentID)
 
@@ -121,12 +107,19 @@ func (s *WebhookService) ingestWebhookInternal(ctx context.Context, psp, eventTy
 	now := time.Now().UTC()
 	signatureStatus := "verified" // Signature was validated in step 2; never store the raw value
 
-	_, err = s.db.Exec(ctx, `
+	// 3. Idempotent insert: the unique index on idempotency_key decides atomically, so two
+	// deliveries of the same webhook arriving together cannot both be processed.
+	tag, err := s.db.Exec(ctx, `
 		INSERT INTO webhook_events (id, psp, event_type, raw_payload, signature, psp_payment_id, internal_payment_id, status, idempotency_key, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		ON CONFLICT (idempotency_key) DO NOTHING
 	`, webhookID, psp, eventType, string(payload), signatureStatus, pspPaymentID, nilIfEmpty(internalPaymentID), models.WebhookStatusProcessing, idempotencyKey, now)
 	if err != nil {
 		return fmt.Errorf("inserting webhook event: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		slog.Info("webhook already processed, skipping", slog.String("idempotency_key", idempotencyKey))
+		return nil
 	}
 
 	// 7. Process based on event type

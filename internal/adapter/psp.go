@@ -9,12 +9,12 @@ import (
 
 // PSPPaymentRequest is the normalized input to any PSP.
 type PSPPaymentRequest struct {
-	Amount      int64
-	Currency    string
-	Description string
-	OrderID     string
+	Amount        int64
+	Currency      string
+	Description   string
+	OrderID       string
 	CustomerEmail string
-	Metadata    map[string]string
+	Metadata      map[string]string
 }
 
 // PSPPaymentResponse is the normalized output from any PSP.
@@ -48,8 +48,10 @@ type PSPAdapter interface {
 	Name() string
 
 	CreatePayment(ctx context.Context, req PSPPaymentRequest) (*PSPPaymentResponse, error)
-	CapturePayment(ctx context.Context, pspPaymentID string, amount int64, currency string) (*PSPCaptureResponse, error)
-	RefundPayment(ctx context.Context, pspPaymentID string, amount int64) (*PSPRefundResponse, error)
+	// idempotencyKey must be stable across retries of the same operation, so a retry after
+	// a lost response or a failed DB commit cannot move money twice at the PSP.
+	CapturePayment(ctx context.Context, pspPaymentID string, amount int64, currency, idempotencyKey string) (*PSPCaptureResponse, error)
+	RefundPayment(ctx context.Context, pspPaymentID string, amount int64, idempotencyKey string) (*PSPRefundResponse, error)
 	CancelPayment(ctx context.Context, pspPaymentID string) error
 	GetPaymentStatus(ctx context.Context, pspPaymentID string) (*PSPStatusResponse, error)
 
@@ -60,4 +62,3 @@ type PSPAdapter interface {
 func traceAttrs(attrs ...attribute.KeyValue) trace.SpanStartOption {
 	return trace.WithAttributes(attrs...)
 }
-

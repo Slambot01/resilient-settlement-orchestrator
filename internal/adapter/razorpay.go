@@ -69,7 +69,8 @@ func (r *RazorpayAdapter) CreatePayment(ctx context.Context, req PSPPaymentReque
 	}, nil
 }
 
-func (r *RazorpayAdapter) CapturePayment(ctx context.Context, pspPaymentID string, amount int64, currency string) (*PSPCaptureResponse, error) {
+// Razorpay rejects capturing an already-captured payment, so a retried capture cannot charge twice.
+func (r *RazorpayAdapter) CapturePayment(ctx context.Context, pspPaymentID string, amount int64, currency, idempotencyKey string) (*PSPCaptureResponse, error) {
 	_, span := razorpayTracer.Start(ctx, "psp.razorpay.capture",
 		traceAttrs(attribute.String("psp.payment_id", pspPaymentID), attribute.Int64("psp.amount", amount)),
 	)
@@ -95,14 +96,18 @@ func (r *RazorpayAdapter) CapturePayment(ctx context.Context, pspPaymentID strin
 	}, nil
 }
 
-func (r *RazorpayAdapter) RefundPayment(ctx context.Context, pspPaymentID string, amount int64) (*PSPRefundResponse, error) {
+func (r *RazorpayAdapter) RefundPayment(ctx context.Context, pspPaymentID string, amount int64, idempotencyKey string) (*PSPRefundResponse, error) {
 	_, span := razorpayTracer.Start(ctx, "psp.razorpay.refund",
 		traceAttrs(attribute.String("psp.payment_id", pspPaymentID), attribute.Int64("psp.refund_amount", amount)),
 	)
 	defer span.End()
 
+	// shortcut: the razorpay-go SDK has no idempotency header, so the key is only stored in notes
+	// for reconciliation to match; a refund retried after a failed DB commit can be duplicated.
+	// Upgrade by checking existing refunds (Refund.All with this note) before creating one.
 	data := map[string]interface{}{
 		"payment_id": pspPaymentID,
+		"notes":      map[string]interface{}{"idempotency_key": idempotencyKey},
 	}
 	if amount > 0 {
 		data["amount"] = amount

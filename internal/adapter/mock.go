@@ -19,17 +19,17 @@ import (
 
 // MockConfig controls simulated PSP behavior.
 type MockConfig struct {
-	SuccessRate    float64       // 0.0–1.0, probability of success
-	LatencyMin     time.Duration // minimum simulated delay
-	LatencyMax     time.Duration // maximum simulated delay
-	WebhookSecret  string
+	SuccessRate   float64       // 0.0–1.0, probability of success
+	LatencyMin    time.Duration // minimum simulated delay
+	LatencyMax    time.Duration // maximum simulated delay
+	WebhookSecret string
 }
 
 func DefaultMockConfig() MockConfig {
 	return MockConfig{
-		SuccessRate: 0.95,
-		LatencyMin:  50 * time.Millisecond,
-		LatencyMax:  200 * time.Millisecond,
+		SuccessRate:   0.95,
+		LatencyMin:    50 * time.Millisecond,
+		LatencyMax:    200 * time.Millisecond,
 		WebhookSecret: "mock_webhook_secret_key",
 	}
 }
@@ -40,12 +40,16 @@ type MockPSP struct {
 	cfg MockConfig
 	mu  sync.Mutex
 	rng *rand.Rand
+	// results replays the outcome of a repeated idempotency key, as a real PSP would.
+	results map[string]interface{}
 }
 
 func NewMockPSP(cfg MockConfig) *MockPSP {
 	return &MockPSP{
 		cfg: cfg,
-		rng: rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), uint64(time.Now().UnixNano()>>32))),
+		rng: rand.New( //nolint:gosec // simulated latency and failures, not security
+			rand.NewPCG(uint64(time.Now().UnixNano()), uint64(time.Now().UnixNano()>>32))),
+		results: make(map[string]interface{}),
 	}
 }
 
@@ -79,11 +83,15 @@ func (m *MockPSP) CreatePayment(ctx context.Context, req PSPPaymentRequest) (*PS
 	}, nil
 }
 
-func (m *MockPSP) CapturePayment(ctx context.Context, pspPaymentID string, amount int64, currency string) (*PSPCaptureResponse, error) {
+func (m *MockPSP) CapturePayment(ctx context.Context, pspPaymentID string, amount int64, currency, idempotencyKey string) (*PSPCaptureResponse, error) {
 	_, span := mockTracer.Start(ctx, "psp.mock.capture",
 		traceAttrs(attribute.String("psp.payment_id", pspPaymentID), attribute.Int64("psp.amount", amount)),
 	)
 	defer span.End()
+
+	if prev, ok := m.replay(idempotencyKey); ok {
+		return prev.(*PSPCaptureResponse), nil
+	}
 
 	m.simulateLatency()
 
@@ -94,17 +102,23 @@ func (m *MockPSP) CapturePayment(ctx context.Context, pspPaymentID string, amoun
 		return nil, err
 	}
 
-	return &PSPCaptureResponse{
+	res := &PSPCaptureResponse{
 		PSPPaymentID: pspPaymentID,
 		Status:       "captured",
-	}, nil
+	}
+	m.remember(idempotencyKey, res)
+	return res, nil
 }
 
-func (m *MockPSP) RefundPayment(ctx context.Context, pspPaymentID string, amount int64) (*PSPRefundResponse, error) {
+func (m *MockPSP) RefundPayment(ctx context.Context, pspPaymentID string, amount int64, idempotencyKey string) (*PSPRefundResponse, error) {
 	_, span := mockTracer.Start(ctx, "psp.mock.refund",
 		traceAttrs(attribute.String("psp.payment_id", pspPaymentID), attribute.Int64("psp.refund_amount", amount)),
 	)
 	defer span.End()
+
+	if prev, ok := m.replay(idempotencyKey); ok {
+		return prev.(*PSPRefundResponse), nil
+	}
 
 	m.simulateLatency()
 
@@ -115,12 +129,14 @@ func (m *MockPSP) RefundPayment(ctx context.Context, pspPaymentID string, amount
 		return nil, err
 	}
 
-	return &PSPRefundResponse{
+	res := &PSPRefundResponse{
 		PSPRefundID:  "mock_ref_" + uuid.NewString()[:8],
 		PSPPaymentID: pspPaymentID,
 		Amount:       amount,
 		Status:       "refunded",
-	}, nil
+	}
+	m.remember(idempotencyKey, res)
+	return res, nil
 }
 
 func (m *MockPSP) CancelPayment(ctx context.Context, pspPaymentID string) error {
@@ -165,6 +181,25 @@ func (m *MockPSP) VerifyWebhookSignature(payload []byte, signature string) error
 		return fmt.Errorf("mock psp: invalid webhook signature")
 	}
 	return nil
+}
+
+func (m *MockPSP) replay(key string) (interface{}, bool) {
+	if key == "" {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	res, ok := m.results[key]
+	return res, ok
+}
+
+func (m *MockPSP) remember(key string, res interface{}) {
+	if key == "" {
+		return
+	}
+	m.mu.Lock()
+	m.results[key] = res
+	m.mu.Unlock()
 }
 
 func (m *MockPSP) simulateLatency() {

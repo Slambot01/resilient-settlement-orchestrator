@@ -41,3 +41,7 @@ tmp/
 
 # Resolved docs (generated)
 docs/*.resolved
+
+# Local study notes and editor/tool leftovers
+interview-prep/
+*.resolved

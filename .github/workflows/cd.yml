@@ -1,7 +1,9 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # CD Pipeline - Build, Push, and Deploy to GKE
 # ─────────────────────────────────────────────────────────────────────────────
-# Triggered on push to main (after CI passes).
+# Run manually from the Actions tab once the GCP secrets below are configured.
+# (Switch back to `push: branches: [main]` when a GCP project is connected;
+# without credentials every push fails at "Authenticate to Google Cloud".)
 # Builds the Docker image, pushes to Artifact Registry, and deploys to GKE.
 #
 # Required GitHub Secrets (set in repo Settings > Secrets):
@@ -13,8 +15,7 @@
 name: CD
 
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 env:
   GO_VERSION: "1.26"

@@ -76,13 +76,14 @@ func (s *StripeAdapter) CreatePayment(ctx context.Context, req PSPPaymentRequest
 	}, nil
 }
 
-func (s *StripeAdapter) CapturePayment(ctx context.Context, pspPaymentID string, amount int64, currency string) (*PSPCaptureResponse, error) {
+func (s *StripeAdapter) CapturePayment(ctx context.Context, pspPaymentID string, amount int64, currency, idempotencyKey string) (*PSPCaptureResponse, error) {
 	_, span := stripeTracer.Start(ctx, "psp.stripe.capture",
 		traceAttrs(attribute.String("psp.payment_id", pspPaymentID), attribute.Int64("psp.amount", amount)),
 	)
 	defer span.End()
 
 	params := &stripe.PaymentIntentCaptureParams{}
+	params.SetIdempotencyKey(idempotencyKey)
 	if amount > 0 {
 		params.AmountToCapture = stripe.Int64(amount)
 	}
@@ -102,7 +103,7 @@ func (s *StripeAdapter) CapturePayment(ctx context.Context, pspPaymentID string,
 	}, nil
 }
 
-func (s *StripeAdapter) RefundPayment(ctx context.Context, pspPaymentID string, amount int64) (*PSPRefundResponse, error) {
+func (s *StripeAdapter) RefundPayment(ctx context.Context, pspPaymentID string, amount int64, idempotencyKey string) (*PSPRefundResponse, error) {
 	_, span := stripeTracer.Start(ctx, "psp.stripe.refund",
 		traceAttrs(attribute.String("psp.payment_id", pspPaymentID), attribute.Int64("psp.refund_amount", amount)),
 	)
@@ -111,6 +112,7 @@ func (s *StripeAdapter) RefundPayment(ctx context.Context, pspPaymentID string, 
 	params := &stripe.RefundParams{
 		PaymentIntent: stripe.String(pspPaymentID),
 	}
+	params.SetIdempotencyKey(idempotencyKey)
 	if amount > 0 {
 		params.Amount = stripe.Int64(amount)
 	}

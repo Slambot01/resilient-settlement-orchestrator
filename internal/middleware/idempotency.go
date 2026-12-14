@@ -3,6 +3,8 @@ package middleware
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"log/slog"
 	"net/http"
@@ -51,15 +53,26 @@ func Idempotency(rdb *redis.Client) func(http.Handler) http.Handler {
 
 			ctx := r.Context()
 
-			// Namespace by merchant to prevent cross-merchant cache poisoning (V-007 fix)
+			// Namespace by merchant to prevent cross-merchant cache poisoning (V-007 fix),
+			// and by method and path so one key reused on another endpoint is a new request.
 			merchantID := MerchantIDFromContext(ctx)
 			if merchantID == "" {
 				merchantID = "_anonymous"
 			}
-			redisKey := "idempotency:" + merchantID + ":" + key
+			redisKey := "idempotency:" + merchantID + ":" + r.Method + ":" + r.URL.Path + ":" + key
 
-			// Atomic claim: SET key "processing" NX EX ttl
-			claimed, err := rdb.SetNX(ctx, redisKey, processingMarker, idempotencyTTL).Result()
+			// Fingerprint the body so a reused key with a different request is rejected, not replayed.
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				writeIdempotencyError(w, http.StatusBadRequest, "INVALID_BODY", "failed to read request body")
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			sum := sha256.Sum256(body)
+			bodyHash := hex.EncodeToString(sum[:])
+
+			// Atomic claim: SET key "<hash>|processing" NX EX ttl
+			claimed, err := rdb.SetNX(ctx, redisKey, bodyHash+"|"+processingMarker, idempotencyTTL).Result()
 			if err != nil {
 				// V-012 fix: fail-closed — reject the request instead of silently proceeding
 				// without idempotency. This prevents double-charges during Redis outages.
@@ -76,6 +89,13 @@ func Idempotency(rdb *redis.Client) func(http.Handler) http.Handler {
 				cached, err := rdb.Get(ctx, redisKey).Result()
 				if err != nil {
 					http.Error(w, `{"success":false,"error":{"code":"IDEMPOTENCY_ERROR","message":"failed to read cached response"}}`, http.StatusInternalServerError)
+					return
+				}
+
+				storedHash, cached := splitStoredHash(cached)
+				if storedHash != "" && storedHash != bodyHash {
+					writeIdempotencyError(w, http.StatusUnprocessableEntity, "IDEMPOTENCY_KEY_REUSED",
+						"idempotency key already used with a different request body")
 					return
 				}
 
@@ -103,11 +123,19 @@ func Idempotency(rdb *redis.Client) func(http.Handler) http.Handler {
 				statusCode:     http.StatusOK,
 			}
 
+			// A panic must not leave the key stuck in "processing" for the whole TTL.
+			defer func() {
+				if p := recover(); p != nil {
+					rdb.Del(context.WithoutCancel(ctx), redisKey)
+					panic(p)
+				}
+			}()
+
 			next.ServeHTTP(rec, r)
 
 			// Cache the response body + status code (only for successful responses)
 			if rec.statusCode >= 200 && rec.statusCode < 300 {
-				cacheResponse(ctx, rdb, redisKey, rec.statusCode, rec.body.String())
+				cacheResponse(ctx, rdb, redisKey, bodyHash, rec.statusCode, rec.body.String())
 			} else {
 				// Failed request — release the key so client can retry
 				rdb.Del(ctx, redisKey)
@@ -116,12 +144,27 @@ func Idempotency(rdb *redis.Client) func(http.Handler) http.Handler {
 	}
 }
 
-// cacheResponse stores "statusCode:body" in Redis so replayed responses use the original status.
-func cacheResponse(ctx context.Context, rdb *redis.Client, key string, statusCode int, body string) {
-	value := strconv.Itoa(statusCode) + ":" + body
+// cacheResponse stores "<bodyHash>|statusCode:body" in Redis so replayed responses use the original status.
+func cacheResponse(ctx context.Context, rdb *redis.Client, key, bodyHash string, statusCode int, body string) {
+	value := bodyHash + "|" + strconv.Itoa(statusCode) + ":" + body
 	if err := rdb.Set(ctx, key, value, idempotencyTTL).Err(); err != nil {
 		slog.Warn("idempotency: failed to cache response", slog.Any("error", err))
 	}
+}
+
+// splitStoredHash separates the "<sha256 hex>|" prefix from a stored value.
+// Values written before the prefix existed come back with an empty hash and are not checked.
+func splitStoredHash(v string) (hash, rest string) {
+	if len(v) > 64 && v[64] == '|' {
+		return v[:64], v[65:]
+	}
+	return "", v
+}
+
+func writeIdempotencyError(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(`{"success":false,"error":{"code":"` + code + `","message":"` + msg + `"}}`))
 }
 
 // parseCachedResponse extracts the status code and body from a cached "statusCode:body" string.
