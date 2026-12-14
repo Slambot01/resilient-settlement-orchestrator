@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
 
 env:
-  GO_VERSION: "1.26"
+  GO_VERSION: "1.26.12"
   GKE_CLUSTER: payment-orchestrator-production-gke
   GKE_NAMESPACE: payment-system
   DEPLOYMENT_NAME: payment-orchestrator

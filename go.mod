@@ -1,6 +1,6 @@
 module github.com/Slambot01/resilient-settlement-orchestrator
 
-go 1.26.3
+go 1.26.12
 
 require (
 	cloud.google.com/go/pubsub/v2 v2.6.0
