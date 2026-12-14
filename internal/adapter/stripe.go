@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/stripe/stripe-go/v82"
@@ -160,6 +161,10 @@ func (s *StripeAdapter) GetPaymentStatus(ctx context.Context, pspPaymentID strin
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
+		var se *stripe.Error
+		if errors.As(err, &se) && se.Code == stripe.ErrorCodeResourceMissing {
+			return nil, fmt.Errorf("stripe get status: %w: %v", ErrPSPPaymentNotFound, err)
+		}
 		return nil, fmt.Errorf("stripe get status: %w", err)
 	}
 
